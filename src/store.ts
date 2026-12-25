@@ -172,14 +172,23 @@ export class Store {
         created: new Date().toISOString(),
         status: "AUTHORIZED",
       };
+      // A re-consent returns the same account under a new uid. Only entries from earlier
+      // consents can be stale: one session may hold several accounts (pockets, currencies)
+      // under one hash, and those must all survive.
+      const incoming = new Set(session.accounts.map((a) => a.uid));
+      const earlier = Object.values(d.accounts).filter((x) => x.session_id !== session.session_id && !incoming.has(x.uid));
+      const fresh = session.accounts.filter((a) => !d.accounts[a.uid]);
+      const sameAccount = (x: { identification_hash?: string; currency: string }, y: { identification_hash?: string; currency: string }) =>
+        !!x.identification_hash && x.identification_hash === y.identification_hash && x.currency === y.currency;
       for (const a of session.accounts) {
-        // A re-consent returns the same account under a new uid; carry the
-        // label and watches over and drop the stale entry.
-        const previous = Object.values(d.accounts).find((x) => x.identification_hash === a.identification_hash && x.uid !== a.uid);
-        if (previous) {
-          for (const w of Object.values(d.watches)) if (w.account === previous.uid) w.account = a.uid;
-          delete d.accounts[previous.uid];
-        }
+        const own = d.accounts[a.uid];
+        const stale = own ? [] : earlier.filter((x) => sameAccount(x, a));
+        const successors = new Set(fresh.filter((x) => sameAccount(x, a)).map((x) => x.uid)).size;
+        // Carry the label and watches over only when there is exactly one candidate on each side.
+        const previous = own ?? (stale.length === 1 && successors === 1 ? stale[0] : undefined);
+        if (previous) for (const w of Object.values(d.watches)) if (w.account === previous.uid) w.account = a.uid;
+        // With fewer successors than old accounts there is no telling which one is gone: keep them.
+        if (successors >= stale.length) for (const x of stale) delete d.accounts[x.uid];
         d.accounts[a.uid] = {
           uid: a.uid,
           session_id: session.session_id,
