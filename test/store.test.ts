@@ -53,3 +53,94 @@ test("starting a login sweeps expired pending auths but keeps live ones", () => 
   s.addPendingAuth({ state: "new", bank: { name: "B", country: "DK" }, started: started(0) });
   assert.deepEqual(Object.keys(s.data.pending_auth).sort(), ["new", "recent"]);
 });
+
+const account = (uid: string, hash?: string, currency = "EUR") => ({ uid, name: uid, currency, identification_hash: hash as string });
+const sessionWith = (id: string, accounts: ReturnType<typeof account>[]) => ({ ...session(id, "", ""), accounts });
+const emptyStore = () => new Store(join(mkdtempSync(join(tmpdir(), "bank-")), "store.json"));
+const watch = (id: string, uid: string) => ({ id, account: uid, rule: { type: "balance_below" as const, amount: 100 }, created: "2026-01-01", active: true, seen: [] });
+
+test("accounts of one session that share an identification hash are all kept", () => {
+  const s = emptyStore();
+  s.addSession(sessionWith("s1", [account("u1", "h1"), account("u2", "h1", "USD"), account("u3", "h3")]));
+  assert.deepEqual(Object.keys(s.data.accounts).sort(), ["u1", "u2", "u3"]);
+});
+
+test("accounts without an identification hash are never matched to each other", () => {
+  const s = emptyStore();
+  s.addSession(sessionWith("s1", [account("u1"), account("u2")]));
+  s.update((d) => void (d.accounts["u1"]!.label = "Main"));
+  s.addSession(sessionWith("s2", [account("u3"), account("u4")]));
+  assert.deepEqual(Object.keys(s.data.accounts).sort(), ["u1", "u2", "u3", "u4"]);
+  assert.equal(s.data.accounts["u1"]!.label, "Main");
+  assert.equal(s.data.accounts["u3"]!.label, undefined);
+});
+
+test("renewing several accounts moves each label and watch to its own successor", () => {
+  const s = emptyStore();
+  s.addSession(sessionWith("s1", [account("u1", "h1"), account("u2", "h2")]));
+  s.update((d) => {
+    d.accounts["u1"]!.label = "Main";
+    d.accounts["u2"]!.label = "Pocket";
+  });
+  s.putWatch(watch("w1", "u1"));
+  s.putWatch(watch("w2", "u2"));
+  s.addSession(sessionWith("s2", [account("u4", "h2"), account("u3", "h1")]));
+  assert.deepEqual(Object.keys(s.data.accounts).sort(), ["u3", "u4"]);
+  assert.equal(s.data.accounts["u3"]!.label, "Main");
+  assert.equal(s.data.accounts["u4"]!.label, "Pocket");
+  assert.equal(s.data.watches["w1"]!.account, "u3");
+  assert.equal(s.data.watches["w2"]!.account, "u4");
+});
+
+test("a shared hash is told apart by currency when the consent is renewed", () => {
+  const s = emptyStore();
+  s.addSession(sessionWith("s1", [account("u1", "h1", "EUR"), account("u2", "h1", "USD")]));
+  s.update((d) => void (d.accounts["u2"]!.label = "Dollars"));
+  s.putWatch(watch("w1", "u2"));
+  s.addSession(sessionWith("s2", [account("u3", "h1", "EUR"), account("u4", "h1", "USD")]));
+  assert.deepEqual(Object.keys(s.data.accounts).sort(), ["u3", "u4"]);
+  assert.equal(s.data.accounts["u3"]!.label, undefined);
+  assert.equal(s.data.accounts["u4"]!.label, "Dollars");
+  assert.equal(s.data.watches["w1"]!.account, "u4");
+});
+
+test("an ambiguous renewal replaces the old accounts without guessing labels or watches", () => {
+  const s = emptyStore();
+  s.addSession(sessionWith("s1", [account("u1", "h1"), account("u2", "h1")]));
+  s.update((d) => void (d.accounts["u1"]!.label = "Main"));
+  s.putWatch(watch("w1", "u1"));
+  s.addSession(sessionWith("s2", [account("u3", "h1"), account("u4", "h1")]));
+  assert.deepEqual(Object.keys(s.data.accounts).sort(), ["u3", "u4"]);
+  assert.deepEqual(s.accounts().map((a) => a.label), [undefined, undefined]);
+  assert.equal(s.data.watches["w1"]!.account, "u1");
+  assert.deepEqual(Object.keys(s.data.sessions), ["s2"]);
+});
+
+test("a partial ambiguous renewal keeps the old accounts, labels and watches", () => {
+  const s = emptyStore();
+  s.addSession(sessionWith("s1", [account("u1", "h1"), account("u2", "h1")]));
+  s.update((d) => void (d.accounts["u2"]!.label = "Pocket"));
+  s.putWatch(watch("w1", "u2"));
+  s.addSession(sessionWith("s2", [account("u3", "h1")]));
+  assert.deepEqual(Object.keys(s.data.accounts).sort(), ["u1", "u2", "u3"]);
+  assert.equal(s.data.accounts["u2"]!.label, "Pocket");
+  assert.equal(s.data.accounts["u3"]!.label, undefined);
+  assert.equal(s.data.watches["w1"]!.account, "u2");
+});
+
+test("an account that keeps its uid keeps its own label and never absorbs a sibling", () => {
+  const s = emptyStore();
+  s.addSession(sessionWith("s1", [account("u1", "h1"), account("u2", "h1")]));
+  s.update((d) => {
+    d.accounts["u1"]!.label = "One";
+    d.accounts["u1"]!.last_polled = "2026-01-01T00:00:00Z";
+    d.accounts["u2"]!.label = "Two";
+  });
+  s.putWatch(watch("w1", "u2"));
+  s.addSession(sessionWith("s2", [account("u1", "h1")]));
+  assert.equal(s.data.accounts["u1"]!.label, "One");
+  assert.equal(s.data.accounts["u1"]!.last_polled, "2026-01-01T00:00:00Z");
+  assert.equal(s.data.accounts["u1"]!.session_id, "s2");
+  assert.equal(s.data.accounts["u2"]!.label, "Two");
+  assert.equal(s.data.watches["w1"]!.account, "u2");
+});
